@@ -32,6 +32,7 @@ import datetime as dt
 import json
 import subprocess
 import threading
+import time
 from pathlib import Path, PureWindowsPath
 
 import pandas as pd
@@ -61,8 +62,14 @@ from src.data_access.qc_board.qc_board_db_store import QcBoardDbStore
 from src.data_access.qc_requests import coupon_db_source, request_db_source
 from src.data_access.qc_requests import coupon_columns
 from src.data_access.qc_requests.request_columns import KIND_FAULT
-from src.data_access.sampling.interval_db_source import (load_intervals,
+from src.data_access.sampling import bath_age
+from src.data_access.sampling import method_db_source
+from src.data_access.sampling.interval_db_source import (load_auto,
+                                                         load_history,
+                                                         load_intervals,
+                                                         set_auto,
                                                          set_interval)
+from src.data_access.sampling.run_lengths import KEPT_VATS
 from src.data_access.sampling.switch_db_source import load_switch, set_switch
 from src.data_access.sem_edx import sem_edx_db_source as sem_db
 from src.data_access.sem_edx import sem_edx_library
@@ -171,7 +178,7 @@ class DbManager:
 
     def __init__(self, config_file_name: str = "db_connection.json",
                  install_confirm=None, ask_image_root=None,
-                 database: str = "") -> None:
+                 database: str = "", plant_database: str = "") -> None:
         # ``install_confirm`` is an optional ``(driver_name, installer_path) -> bool``
         # callback asked before the ODBC-driver installer runs. It lets the GUI pop a
         # Yes/No dialog while this data-layer class stays Qt-free. None (headless /
@@ -190,6 +197,11 @@ class DbManager:
         # contained user exists on both.
         if database:
             cfg = {**cfg, "DB_DATABASE": database}
+        # Both halves pointed somewhere else, which is what a tool reading the
+        # real plant's history needs: the electrode list and the verdicts have
+        # to come from the SAME database or the sequence is two systems mixed.
+        if plant_database:
+            cfg = {**cfg, "DB_PLANT_DATABASE": plant_database}
         self._driver_name = cfg["DB_DRIVER"]
         self._conn_str = self._build_connection_string(cfg)
         # dbo.MetaData and dbo.ProcessData belong to the production system: this
@@ -215,6 +227,21 @@ class DbManager:
         if self._plant_conn_str != self._conn_str:
             print(f"Reading the plant tables from {self._plant_database}, "
                   f"writing to {cfg['DB_DATABASE']}")
+        # THE BATH AGES COME FROM PRODUCTION whatever this build writes to.
+        # analyser.vw_electrode_plating exists only there, and how many amp
+        # hours a physical vat has taken is one fact with one answer. The same
+        # connection on a production build, where they are the same database.
+        self._age_database = app_config.production_database() or self._database
+        age_conn_str = (
+            self._conn_str if self._age_database == self._database
+            else self._build_connection_string(
+                {**cfg, "DB_DATABASE": self._age_database}))
+        self._age_session = (self._session if age_conn_str == self._conn_str
+                             else SqlSession(age_conn_str))
+        # ``{vat: BathAge}`` and when it was read, since the figure moves by
+        # one electrode's charge at a time. See bath_age.TTL_SECONDS.
+        self._ages: dict = {}
+        self._ages_read_at = 0.0
         # Which vat each electrode was plated in, joined in from the process
         # log. Deliberately NOT read here: the window has nothing to do with
         # this column while it opens, and the process log is a far bigger table
@@ -376,8 +403,21 @@ class DbManager:
         """
         return request_db_source.load_requests(self._session)
 
+    def get_probe_electrodes(self) -> set[str]:
+        """The electrodes whose test a nearby failure asked for.
+
+        NOT EVIDENCE OF A RATE. Those tests were asked for precisely because
+        something had already gone wrong, so counting them would tighten the
+        sampling interval twice over one event. Which test was a probe is
+        recorded on the request, not on the electrode, which is why this is a
+        read rather than something the rule can work out. See ``recent``.
+        """
+        return {electrode
+                for electrode, detail in self.get_qc_request_details().items()
+                if str(detail.get("kind") or "") == KIND_FAULT}
+
     def get_qc_request_details(self) -> dict[str, dict]:
-        """``{electrode: {state, requested, coupons}}``. Read on every render.
+        """``{electrode: {state, kind, requested, coupons}}``. Read every render.
 
         One read for all three, so a screen that grows another thing to show
         about a request does not grow another round trip with it.
@@ -527,9 +567,69 @@ class DbManager:
         """
         return load_intervals(self._session)
 
-    def set_sampling_interval(self, vat: str, electrodes_between: int) -> bool:
-        """Record one vat's interval. False when it could not be written."""
-        return set_interval(self._session, vat, electrodes_between)
+    def set_sampling_interval(self, vat: str, electrodes_between: int,
+                              set_by: str = "person") -> bool:
+        """Record one vat's interval. False when it could not be written.
+
+        ``set_by`` is written into the history beside the figure, so a rate
+        that moved can be read back as somebody's decision or the rule's.
+        """
+        return set_interval(self._session, vat, electrodes_between, set_by)
+
+    def get_interval_history(self) -> dict:
+        """``{vat: the changes to its interval, oldest first}``.
+
+        What the rate line is drawn from. Empty on a database without 019,
+        and then there is no line, which is the truth: nothing recorded what
+        the interval was before that table existed.
+        """
+        return load_history(self._session)
+
+    def get_vat_ages(self, refresh: bool = False) -> dict:
+        """``{vat: BathAge}``, the amp hours each bath has taken since its dump.
+
+        Cached for ``bath_age.TTL_SECONDS``: it is two small queries, but the
+        adaptive tab asks on every redraw and the answer moves by one
+        electrode's charge at a time. Meant to be called from the deferred
+        worker, so a slow answer never holds the window.
+
+        A read that comes back with nothing leaves the last good answer in
+        place: an unreachable production database should cost the tab its
+        freshness, not its ages.
+        """
+        fresh = time.monotonic() - self._ages_read_at < bath_age.TTL_SECONDS
+        if self._ages and fresh and not refresh:
+            return dict(self._ages)
+        ages = bath_age.read(self._age_session, KEPT_VATS)
+        self._ages_read_at = time.monotonic()
+        if ages:
+            self._ages = ages
+        return dict(self._ages)
+
+    def get_vat_auto(self) -> dict[str, bool]:
+        """``{vat: whether the adaptive method may move its interval}``.
+
+        Read on every render rather than cached, for the reason the intervals
+        beside it are: a switch thrown on another machine moves the rate for
+        the whole line, so this one has to see it without a restart.
+        """
+        return load_auto(self._session)
+
+    def set_vat_auto(self, vat: str, on: bool) -> bool:
+        """Let one vat adjust its own interval, or stop it."""
+        return set_auto(self._session, vat, on)
+
+    def get_sampling_method(self) -> str:
+        """Which method decides the interval: ``adaptive`` or ``statistical``.
+
+        The statistical one on a database that has not had migration 018,
+        which is how the plant ran before either of them was a choice.
+        """
+        return method_db_source.load_method(self._session)
+
+    def set_sampling_method(self, method: str) -> bool:
+        """Hand the interval to one method. False when it could not be written."""
+        return method_db_source.set_method(self._session, method)
 
     def get_sampling_switch(self) -> bool | None:
         """Is automatic sampling on? None where there is no switch to read.

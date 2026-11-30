@@ -112,6 +112,14 @@ _EDGES = (OLDEST, NEWEST)
 _DEFAULT_RANGE = (13900, NEWEST)
 
 
+def _int(value, fallback: int) -> int:
+    """A whole number from config, or the fallback where it is unusable."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return fallback
+
+
 def _edge(value, fallback):
     """One end of the range: a marking number, or one of the two edge words."""
     if isinstance(value, str) and value.strip().lower() in _EDGES:
@@ -133,6 +141,46 @@ def sampling_default_range() -> tuple:
     stored = load_config().get("sampling", {}).get("default_range", {})
     return (_edge(stored.get("from"), _DEFAULT_RANGE[0]),
             _edge(stored.get("to"), _DEFAULT_RANGE[1]))
+
+
+def adaptive_ladder() -> tuple[int, int, tuple]:
+    """The adaptive method's ``(floor, memory, bands)``, as config.json has them.
+
+    Each band is ``(name, up to amp hours, ceiling, release, failures to the
+    floor)``, in age order, the last one with ``None`` for no upper limit. Five
+    numbers decide the whole method, which is why they are config and not code.
+    An unreadable or absent section falls back to what the plant agreed, so the
+    app runs on a machine whose config file predates it.
+    """
+    from src.data_access.sampling.adaptive import (
+        DEFAULT_BANDS, DEFAULT_FLOOR, DEFAULT_MEMORY,
+    )
+
+    stored = load_config().get("sampling", {}).get("adaptive_ladder", {}) or {}
+    floor = _int(stored.get("floor"), DEFAULT_FLOOR)
+    memory = _int(stored.get("memory_tests"), DEFAULT_MEMORY)
+    bands = []
+    for entry in stored.get("bands") or ():
+        try:
+            bands.append((str(entry["name"]), entry.get("up_to_amp_hours"),
+                          int(entry["ceiling"]), float(entry["release"]),
+                          int(entry["failures_to_floor"])))
+        except (KeyError, TypeError, ValueError):
+            print(f"Skipping an unreadable adaptive band: {entry}")
+    return floor, memory, tuple(bands) or DEFAULT_BANDS
+
+
+def preview_production_history(default: bool = False) -> bool:
+    """Whether the adaptive tab draws production's electrodes on a test build.
+
+    A test database holds made up verdicts, and a tab whose whole job is to
+    read a plant's recent history says nothing when drawn from them. Reads
+    only, through a second connection; the app still writes where it was
+    pointed.
+    """
+    stored = load_config().get("sampling", {}).get("preview_production_history",
+                                                   default)
+    return bool(stored)
 
 
 def set_sampling_default_range(start, end) -> None:

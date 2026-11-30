@@ -24,7 +24,7 @@ from PyQt6.QtGui import QColor, QFont, QFontMetricsF
 from PyQt6.QtWidgets import (
     QAbstractSpinBox, QApplication, QDialog, QFrame, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea,
-    QSlider, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QSlider, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from src.data_access import app_config
@@ -40,21 +40,19 @@ from .styles.button_styles import (
     PRIMARY_BUTTON_STYLE, SECONDARY_BUTTON_STYLE, apply_modern_shadow,
 )
 from .styles.input_styles import INPUT_FIELD_STYLE
+from .styles.table_styles import SCROLLBAR_STYLE
 from .widgets.flow_layout import DIVIDER, flow_host
 from .widgets.no_wheel_tabs import NoWheelTabWidget
+from .widgets.sampling_history import EVIDENCE_TITLE, VatHistories
 from .widgets.sampling_range_dialog import SamplingRangeDialog
-from .widgets.sampling_start_dialog import SamplingStartDialog
 from .widgets.skeleton_overlay import SkeletonOverlay
-from .widgets.toggle_switch import OFF_FILL, ON_FILL, ToggleSwitch
+from .widgets.vat_rate_card import (  # the look both tabs draw a rate in
+    CARD, CARD_RADIUS, CARD_WIDTH, EDGE, FONT, PANEL_MIN_HEIGHT, RATE_PREFIX,
+    RATE_SIZE, intervals_panel, rate_box, rate_card, rate_label, vat_heading,
+)
 
 TITLE = "QC Sampling"
 BACKDROP = "#EEF4F5"
-CARD = "#FFFFFF"
-EDGE = "#DCE8EA"
-# Named rather than left to Qt's default. Every other style in this app names
-# its family, and a widget that does not inherits whatever the platform picks,
-# which is not always a font with the glyphs to draw a number in.
-FONT = "'Segoe UI', 'Inter', Arial, sans-serif"
 # Header plus this many rows before the table starts scrolling. Sized to its
 # contents below that, so a plant with five vats does not leave a hand's width
 # of white between the table and the chart under it.
@@ -92,9 +90,6 @@ BAD_COLUMNS = range(2, 8)
 SPACER_COLUMN = 8
 GOOD_COLUMNS = range(9, 15)
 SPACER_WIDTH = 26
-# Barely rounded. These panels are dense tables of numbers, and a large radius
-# on a card that is mostly grid reads as a bubble with a spreadsheet in it.
-CARD_RADIUS = 6
 # Breathing room each side of a cell's text, on top of what Qt measures.
 CELL_PAD = 12
 # A column may be squeezed to this, and no further. Past it the figures stop
@@ -156,13 +151,9 @@ PEAK_TINT = "#E6F5F2"
 # The panel beside each plot. Fixed, so the plot beside it does not resize as
 # the figures in it change, and wide enough for its longest sentence on one
 # line.
-PANEL_WIDTH = 250
 # The panel scrolls below this rather than propping the window open. It was the
 # single biggest thing stopping the tab being made shorter, 283px of the 736
 # the window would not go under.
-PANEL_MIN_HEIGHT = 96
-PANEL_INNER = "panelInner"
-PANEL_HEADERS = ("Vat", "Interval")
 _LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 # Every stylesheet in here is scoped to one object name. A bare "QWidget" or
 # "QFrame" selector matches a QToolTip as well, because a tooltip is a label in
@@ -171,6 +162,10 @@ _LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 # paints nothing, and on Windows nothing comes out black: every tooltip in the
 # control bar was an unreadable slab.
 TAB_NAME = "samplingTab"
+# Room for three vats' rate lines at the foot of the page, a fixed share
+# each. Fixed rather than stretched: inside a scrolling page a chart that
+# takes whatever height is going grows the page, which gives it more height.
+HISTORY_HEIGHT = 330
 GROUP_NAME = "barGroup"
 HOST_NAME = "barHost"
 SEPARATOR_NAME = "barSeparator"
@@ -216,22 +211,11 @@ QSlider::handle:horizontal {{ background: {CARD}; border: 2px solid {GOOD};
                               width: 13px; height: 13px; margin: -6px 0;
                               border-radius: 8px; }}
 """
-# The switch in the corner of the control bar, and what it says beside it.
-# Loud on purpose: whether QC is sampling at all is the one thing on this tab
-# somebody has to be able to read without looking for it.
-SWITCH_NAME = "samplingSwitch"
-SWITCH_TEXT = "QC Automatic Sampling is {}"
-SWITCH_LABEL_STYLE = ("font-family: {font}; font-size: 14px; font-weight: 800;"
-                      "letter-spacing: 0.2px; color: {colour};"
-                      "background: transparent; border: none;")
-SWITCH_TIP_ON = ("Automatic sampling is on. Both applications raise the "
-                 "electrode each vat is due to be sampled at.")
-SWITCH_TIP_OFF = ("Automatic sampling is off. Nothing is asked for by the "
-                  "interval rule, on this machine or any other.\n\n"
-                  "Requests raised by hand, and the ones raised around a "
-                  "failure, are unaffected.")
-SWITCH_FAILED = ("The switch could not be changed.\n\n"
-                 "It is left as the database still has it.")
+# Said on the boxes rather than in a dialog nobody would read: the figure is
+# still shown, it just is not this tab's to change.
+NOT_YOURS_TO_SET = ("The adaptive method is deciding the rate.\n\n"
+                    "Switch it over at the top of the tab to set these by "
+                    "hand again.")
 SPACER_TINT = "#F3F7F8"
 # The totals row, set apart by a wash rather than by a repeated header.
 TOTALS_TINT = "#EDF3F4"
@@ -557,52 +541,6 @@ class _Separator(QFrame):
         return QSize(0, self._hint.height())
 
 
-def _panel_caption(text: str, strong: bool = False) -> QLabel:
-    """A heading or a vat name in the sampling interval panel."""
-    label = QLabel(text)
-    # The same ink the tables print in. Grey headings beside black figures read
-    # as a different, lesser kind of information, and they are not.
-    label.setStyleSheet(
-        f"color: {INK}; font-family: {FONT}; font-size: {COMPACT_PT}pt;"
-        f"font-weight: {700 if strong else 600};"
-        f"background: transparent; border: none;")
-    return label
-
-
-def _panel_note() -> QLabel:
-    """The line under one vat's interval, saying how far off the optimum it is."""
-    label = QLabel()
-    label.setWordWrap(True)
-    label.setStyleSheet(
-        f"color: {INK}; font-family: {FONT}; font-size: {COMPACT_PT}pt;"
-        f"background: transparent; border: none; margin-bottom: 8px;")
-    return label
-
-
-def _optimum_note(current: int, best: int | None,
-                  measured: bool = True) -> str:
-    """How far this vat's interval is from the best one, and which way.
-
-    In electrodes and in words rather than as a signed number, because a longer
-    interval means LESS testing and a bare plus sign reads as more.
-    """
-    if not measured:
-        # Nothing. This range has no runs for the vat, so there is no honest
-        # thing to say about its interval, and saying that in words on a row
-        # that already shows no figures is noise.
-        return ""
-    if best is None:
-        return "No interval here pays for itself."
-    step = best - current
-    if not step:
-        # Nothing. The box says 12 and the table says 12, and a line spelling
-        # that out is a line to read on every other vat as well.
-        return ""
-    unit = "electrode" if abs(step) == 1 else "electrodes"
-    return (f"Optimal interval is {abs(step)} {unit} "
-            f"{'less' if step > 0 else 'more'} frequent.")
-
-
 # Qt's own limit for "no maximum", so a hint can tell whether one was set.
 _NO_MAX = 16777215
 
@@ -674,26 +612,17 @@ def _table(headers, compact: bool = False, parent=None,
 class QcSamplingWidget(QWidget):
     """Range in, run lengths out. A tab, with no backend of its own."""
 
-    def __init__(self, get_intervals=None, on_interval_changed=None,
-                 get_switch=None, on_switch_changed=None) -> None:
+    def __init__(self, get_intervals=None, on_interval_changed=None) -> None:
         """Injected callables only, no backend.
 
         ``get_intervals`` returns ``{vat: electrodes between samples}`` and
         ``on_interval_changed(vat, value)`` returns False when it could not be
-        saved. ``get_switch`` answers whether automatic sampling is on, or None
-        where this database has no switch to read, and
-        ``on_switch_changed(on, start_now)`` throws it. All default to None so
-        the tab still builds in a test with no database behind it, and then
-        every vat reads at the default and the switch is not shown at all.
+        saved. Both default to None so the tab still builds in a test with no
+        database behind it, and then every vat reads at the default.
         """
         super().__init__()
         self._get_intervals = get_intervals
         self._on_interval_saved = on_interval_changed
-        self._get_switch = get_switch
-        self._on_switch_saved = on_switch_changed
-        # None until something has answered: not the same as off, and the
-        # control stays hidden until it is one or the other.
-        self._switch_state: bool | None = None
         # The last answer from the database, so the panels can be redrawn
         # without a query per spin box.
         self._intervals: dict[str, int] = {}
@@ -705,16 +634,54 @@ class QcSamplingWidget(QWidget):
 
         self.setObjectName(TAB_NAME)
         self.setStyleSheet(f"QWidget#{TAB_NAME} {{ background: {BACKDROP}; }}")
-        layout = QVBoxLayout(self)
+        # The intervals keep the top right corner, the same place and the
+        # same panel the adaptive tab puts them in. Everything this tab
+        # measures goes in the column beside it. A list of one, since
+        # everything that refreshes them was written when each vat page
+        # carried a copy.
+        panel = self._new_interval_panel()
+
+        work = QVBoxLayout()
+        work.setContentsMargins(0, 0, 0, 0)
+        work.setSpacing(14)
+        work.addWidget(self._controls(), 0)
+        # Full width of this column, both of them. The per vat table has
+        # fifteen columns and wants every pixel; the tabs below hold a table
+        # and a plot side by side and want the same.
+        work.addWidget(self._summary_card(), 0)
+        work.addWidget(self._vat_tabs_card(), 1)
+        # The same history the adaptive tab draws, under the analysis that
+        # argues for a rate: whichever method is in charge, the plant was
+        # sampled at one rate at a time.
+        work.addWidget(self._history_card(), 0)
+
+        content = QWidget()
+        content.setObjectName("samplingPage")
+        content.setStyleSheet(
+            "QWidget#samplingPage { background: transparent; }")
+        layout = QHBoxLayout(content)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(14)
-        layout.addWidget(self._controls(), 0)
+        layout.addLayout(work, 1)
+        layout.addWidget(panel["frame"], 0)
+        self._interval_panels = [panel]
 
-        # Full width, both of them. The per vat table has fifteen columns and
-        # wants every pixel; the tabs below hold a table and a plot side by
-        # side and want the same.
-        layout.addWidget(self._summary_card(), 0)
-        layout.addWidget(self._vat_tabs_card(), 1)
+        # THE PAGE SCROLLS. There is more on this tab than a laptop screen
+        # holds now that the history is under the analysis, and a card half
+        # off the bottom is a card nobody reads.
+        self.page = QScrollArea()
+        self.page.setWidget(content)
+        self.page.setWidgetResizable(True)
+        self.page.setFrameShape(QFrame.Shape.NoFrame)
+        self.page.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.page.viewport().setStyleSheet("background: transparent;")
+        self.page.setStyleSheet("QScrollArea { background: transparent;"
+                                "border: none; }" + SCROLLBAR_STYLE)
+        page = QVBoxLayout(self)
+        page.setContentsMargins(0, 0, 0, 0)
+        page.setSpacing(0)
+        page.addWidget(self.page, 1)
 
         # Scoped to this tab. The filter is on the application, so without a
         # check that the caret is inside here it would be ending edits in the
@@ -877,84 +844,8 @@ class QcSamplingWidget(QWidget):
                 flow.addWidget(_Separator(BAR_GROUP_GAP))
             flow.addWidget(_bar_group(group, host))
 
-        # The switch sits outside the flow, at the right hand end, so that a
-        # bar wrapping onto a second row leaves it where it was rather than
-        # carrying it down with the last group.
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(BAR_GROUP_GAP)
-        row.addWidget(host, 1)
-        row.addWidget(self._switch_group(), 0,
-                      Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
-        box.addLayout(row, 0)
+        box.addWidget(host, 0)
         return frame
-
-    def _switch_group(self) -> QWidget:
-        """The on/off switch, and what it says in words beside it."""
-        self.switch_label = QLabel()
-        self.switch = ToggleSwitch()
-        self.switch.requested.connect(self._on_switch_requested)
-
-        group = QWidget()
-        # Scoped by name, like every other rule in this file: a bare selector
-        # reaches the tooltip window too and paints it black on Windows.
-        group.setObjectName(SWITCH_NAME)
-        group.setStyleSheet(f"QWidget#{SWITCH_NAME} {{ background: transparent; }}")
-        line = QHBoxLayout(group)
-        line.setContentsMargins(0, 0, 0, 0)
-        line.setSpacing(10)
-        line.addWidget(self.switch_label, 0)
-        line.addWidget(self.switch, 0)
-        # Hidden until something says which way it is. A switch drawn at a
-        # guess is worse than no switch.
-        self._show_switch(None)
-        return group
-
-    def _show_switch(self, state: bool | None) -> None:
-        """Draw the switch as this, or hide it where there is nothing to draw."""
-        self._switch_state = state
-        known = state is not None
-        for widget in (self.switch_label, self.switch):
-            widget.setVisible(known)
-        if not known:
-            return
-        word, colour = ("on", ON_FILL) if state else ("off", OFF_FILL)
-        self.switch_label.setText(SWITCH_TEXT.format(word))
-        self.switch_label.setStyleSheet(
-            SWITCH_LABEL_STYLE.format(font=FONT, colour=colour))
-        tip = SWITCH_TIP_ON if state else SWITCH_TIP_OFF
-        self.switch_label.setToolTip(tip)
-        self.switch.setToolTip(tip)
-        self.switch.set_state(state)
-
-    def _on_switch_requested(self, wanted: bool) -> None:
-        """Throw it, after asking where the count starts if it is going on.
-
-        The control only moves once the database has agreed, so a write that
-        did not land leaves the tab saying what is actually stored.
-        """
-        if self._on_switch_saved is None:
-            return
-        start_now = False
-        if wanted:
-            dialog = SamplingStartDialog(self, self._intervals)
-            if not dialog.exec() or dialog.start_now is None:
-                return
-            start_now = bool(dialog.start_now)
-        if not self._on_switch_saved(wanted, start_now):
-            QMessageBox.warning(self, TITLE, SWITCH_FAILED)
-            return
-        self._show_switch(wanted)
-
-    def reload_switch(self) -> None:
-        """Re-read the switch. It is one row, and another machine may have
-        thrown it."""
-        if self._get_switch is None:
-            return
-        try:
-            self._show_switch(self._get_switch())
-        except Exception as e:
-            print(f"Could not read the sampling switch: {e}")
 
     def _on_gap(self, value: int) -> None:
         """Retitle the slider and re-measure at the new tolerance."""
@@ -1007,6 +898,23 @@ class QcSamplingWidget(QWidget):
         self._skeleton = SkeletonOverlay(self.table, columns=8)
         return frame
 
+    def _history_card(self) -> QWidget:
+        """The rate each vat has been sampled at, and nothing else.
+
+        THE LINE ONLY. The ticks behind it are the adaptive method arguing
+        from individual results; this tab argues from run lengths over a
+        range, and the one thing the two share is the rate itself.
+        """
+        frame, box = _card(EVIDENCE_TITLE)
+        self.histories = VatHistories(marks=False)
+        self.histories.setFixedHeight(HISTORY_HEIGHT)
+        box.addWidget(self.histories, 1)
+        return frame
+
+    def show_history(self, vats) -> None:
+        """Draw the sampling history, the same vats the adaptive tab is given."""
+        self.histories.show_vats(vats)
+
     def _vat_tabs_card(self) -> QWidget:
         """One tab per vat, each holding that vat's numbers AND its curve.
 
@@ -1030,10 +938,10 @@ class QcSamplingWidget(QWidget):
             f"QTabBar::tab:selected {{ color: {INK};"
             f"border-bottom: 3px solid {GOOD}; }}")
         self._vat_pages: dict = {}
-        # Every tab carries the same panel listing every vat, so they are kept
-        # in a flat list and refreshed together.
-        self._interval_panels: list = []
-        self._best_by_vat: dict = {}
+        # Whether the figures here may be typed in. False while the adaptive
+        # method owns them: two owners of one number is the one thing the pair
+        # of methods cannot have.
+        self._intervals_editable = True
         # What the shared columns last came to, so a pass that changes it can
         # ask for one more.
         self._table_width = 0
@@ -1058,7 +966,6 @@ class QcSamplingWidget(QWidget):
             remembered = self.vat_tabs.currentIndex()
             self.vat_tabs.clear()
             self._vat_pages = {}
-            self._interval_panels = []
             for name in names:
                 page = QWidget()
                 line = QHBoxLayout(page)
@@ -1072,11 +979,8 @@ class QcSamplingWidget(QWidget):
                 holder.addStretch(1)
                 canvas = NetSavedCanvas(page)
                 canvas.widget.setMinimumHeight(MIN_PLOT_HEIGHT)
-                panel = self._new_interval_panel(page)
-                self._interval_panels.append(panel)
                 line.addWidget(table_host, 0)
                 line.addWidget(canvas.widget, 1)
-                line.addWidget(panel["frame"], 0)
                 self._vat_pages[name] = (table, canvas)
                 self.vat_tabs.addTab(page, name)
             if 0 <= remembered < len(names):
@@ -1086,17 +990,12 @@ class QcSamplingWidget(QWidget):
         # on every step of a slider meant a brand new top-level widget several
         # times a second, which is what was flashing on screen mid drag.
         efficiency = self.efficiency_slider.value() / 100.0
-        self._best_by_vat = {}
         for name, entity in zip(names, entities):
             table, canvas = self._vat_pages[name]
             self._fill_advice(table, entity)
             curve = interval_curve(entity.bad.lengths, entity.bad_fraction,
                                    efficiency)
             canvas.draw(curve)
-            if entity is not analysis.overall:
-                best = best_option(curve)
-                self._best_by_vat[entity.vat] = (best.sampling_interval
-                                                 if best else None)
 
         # Every vat, every time, not only the ones this range has runs for.
         # A vat is in production whether or not the window happens to cover any
@@ -1148,92 +1047,51 @@ class QcSamplingWidget(QWidget):
         text.deselect()
         editor.clearFocus()
 
-    def _new_interval_panel(self, parent) -> dict:
+    def _new_interval_panel(self) -> dict:
         """What each vat is sampled at today, set against what it should be.
 
-        A stand-in for a setting the app will own. Typing here writes a small
-        JSON file beside the script, never the database.
+        THE SAME PANEL THE ADAPTIVE TAB SHOWS, in the same corner. One figure
+        between the two methods, so it is drawn one way and kept one place.
         """
-        frame = QFrame(parent)
-        frame.setObjectName("panel")
-        frame.setStyleSheet(
-            f"QFrame#panel {{ background: {BACKDROP}; border: 1px solid {EDGE};"
-            f"border-radius: {CARD_RADIUS}px; }}")
-        frame.setFixedWidth(PANEL_WIDTH)
-        # A floor low enough to be worth having, and it scrolls under it. Sized
-        # to its contents the panel was the tallest thing in the row and set
-        # the whole window's minimum height on its own.
-        frame.setMinimumHeight(PANEL_MIN_HEIGHT)
-
-        # The rows live in a scroll area so the panel can be squeezed. Its own
-        # frame is off and its background transparent, so it reads as part of
-        # the card rather than as a box inside a box.
-        area = QScrollArea(frame)
-        area.setWidgetResizable(True)
-        area.setFrameShape(QFrame.Shape.NoFrame)
-        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        area.setStyleSheet("QScrollArea { background: transparent;"
-                           " border: none; }" + SLIM_SCROLLBAR)
-        area.viewport().setStyleSheet("background: transparent;")
-
-        inner = QWidget()
-        inner.setObjectName(PANEL_INNER)
-        inner.setStyleSheet(f"QWidget#{PANEL_INNER} {{ background: transparent; }}")
-        area.setWidget(inner)
-
-        outer = QVBoxLayout(frame)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(area)
-
-        box = QVBoxLayout(inner)
-        box.setContentsMargins(COMPACT_PAD, COMPACT_PAD, COMPACT_PAD, COMPACT_PAD)
-        box.setSpacing(12)
-        box.addWidget(_panel_caption("Current sampling intervals", strong=True))
-
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(6)
-        for column, heading in enumerate(PANEL_HEADERS):
-            grid.addWidget(_panel_caption(heading), 0, column, _LEFT)
-        box.addLayout(grid, 0)
-        box.addStretch(1)
-        return {"frame": frame, "inner": inner, "grid": grid, "rows": {}}
+        frame, inner, column = intervals_panel()
+        return {"frame": frame, "inner": inner, "column": column, "rows": {}}
 
     def _interval_rows(self, panel: dict, vats: list[str]) -> None:
-        """One row per vat. Built once and refilled after that, like the tables."""
+        """One card per vat, built once and refilled after that.
+
+        THE SAME CARD THE ADAPTIVE TAB DRAWS, with a box in place of its
+        switch: both tabs are showing one vat's rate, and until they looked
+        alike the pair read as two unrelated screens.
+        """
         if list(panel["rows"]) == vats:
             return
-        grid = panel["grid"]
-        while grid.count() > len(PANEL_HEADERS):
-            widget = grid.takeAt(grid.count() - 1).widget()
+        column = panel["column"]
+        while column.count():
+            widget = column.takeAt(0).widget()
             if widget:
                 widget.setParent(None)
                 widget.deleteLater()
 
         panel["rows"] = {}
-        for line, vat in enumerate(vats):
-            spin = QSpinBox(panel["inner"])
-            spin.setRange(current_intervals.MIN_INTERVAL,
-                          current_intervals.MAX_INTERVAL)
+        for vat in vats:
+            spin = rate_box(panel["inner"])
             spin.setValue(current_intervals.current_for(self._intervals, vat))
-            spin.setMinimumHeight(BAR_HEIGHT)
-            spin.setStyleSheet(INPUT_FIELD_STYLE)
-            # Otherwise typing 15 over 12 saves 1 on the way to 15. The value
-            # is committed on Enter or when the box loses focus.
-            spin.setKeyboardTracking(False)
-            note = _panel_note()
-            # Two rows per vat: the interval, then how far off it is. The note
-            # spans both columns, it is a sentence and not a figure.
-            top = 1 + line * 2
-            grid.addWidget(_panel_caption(vat), top, 0, _LEFT)
-            grid.addWidget(spin, top, 1, _LEFT)
-            grid.addWidget(note, top + 1, 0, 1, 2)
-            # Saved on every change rather than on close, so nothing typed here
-            # is lost when the window goes away without ceremony.
             spin.valueChanged.connect(
                 lambda value, name=vat: self._on_interval_changed(name, value))
-            panel["rows"][vat] = {"spin": spin, "note": note}
+            card, box = rate_card()
+            rate = QHBoxLayout()
+            rate.setContentsMargins(0, 0, 0, 0)
+            rate.setSpacing(8)
+            rate.addWidget(rate_label(RATE_PREFIX), 0)
+            rate.addWidget(spin, 1)
+            box.addWidget(vat_heading(vat), 0)
+            box.addLayout(rate, 0)
+            # The card is the height of the fullest one on either tab, so the
+            # room this one does not need is kept at its foot rather than
+            # spread through it.
+            box.addStretch(1)
+            column.addWidget(card, 0)
+            panel["rows"][vat] = {"spin": spin, "card": card}
 
     def _on_interval_changed(self, vat: str, value: int) -> None:
         """Save it, then redraw every tab's panel from what was saved.
@@ -1258,6 +1116,11 @@ class QcSamplingWidget(QWidget):
             self._intervals = dict(self._get_intervals() or {})
         self._refresh_interval_panels()
 
+    def set_intervals_editable(self, editable: bool) -> None:
+        """Let the intervals be typed here, or show them read only."""
+        self._intervals_editable = bool(editable)
+        self._refresh_interval_panels()
+
     def _refresh_interval_panels(self) -> None:
         """The stored intervals against the best rates, on every tab.
 
@@ -1273,12 +1136,9 @@ class QcSamplingWidget(QWidget):
                     row["spin"].blockSignals(True)
                     row["spin"].setValue(current)
                     row["spin"].blockSignals(False)
-                # Absent and None are different: absent means this range has
-                # no runs for the vat, None means it has them and none of the
-                # intervals is worth running.
-                row["note"].setText(
-                    _optimum_note(current, self._best_by_vat.get(vat),
-                                  vat in self._best_by_vat))
+                row["spin"].setEnabled(self._intervals_editable)
+                row["spin"].setToolTip(
+                    "" if self._intervals_editable else NOT_YOURS_TO_SET)
 
     def _numbers(self) -> list[int]:
         """Every marking number on record, for seeding and resetting the range."""
@@ -1434,10 +1294,6 @@ class QcSamplingWidget(QWidget):
         """
         super().showEvent(event)
         QTimer.singleShot(0, self._layout_tables)
-        # One row, read on the way in rather than on a timer: the switch is
-        # thrown from either machine and seeing a stale one here would be
-        # worse than the read costs.
-        self.reload_switch()
 
     def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         """Re-share the width whenever there is a different amount of it.

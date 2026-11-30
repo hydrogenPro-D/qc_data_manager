@@ -21,10 +21,11 @@ from src.data_access.electrodes.electrode_columns import (
 from src.data_access import app_config
 from src.data_access.sampling import current_intervals as ci
 from src.gui.sampling_gui import (
-    BAD, GAIN_COLUMN, GOOD, MIN_ADVICE_WIDTH, MIN_PLOT_HEIGHT,
+    BAD, GAIN_COLUMN, GOOD, HISTORY_HEIGHT, MIN_ADVICE_WIDTH, MIN_PLOT_HEIGHT,
     PANEL_MIN_HEIGHT, SPACER_COLUMN, SPACER_WIDTH, QcSamplingWidget,
-    _align, _optimum_note, _wide,
+    _align, _wide,
 )
+from src.gui.widgets.sampling_history import VatSampling
 
 _app = QApplication.instance() or QApplication([])
 
@@ -200,15 +201,6 @@ class TestTheIntervalPanel(_Tab):
         self.tab.load_data(frame(self._rows()))
         panel = self.tab._interval_panels[0]
         self.assertEqual(list(panel["rows"]), ["28", "29", "30"])
-
-    def test_a_vat_the_range_says_nothing_about_stays_silent(self):
-        self.tab.load_data(frame(self._rows()))
-        panel = self.tab._interval_panels[0]
-        self.assertEqual(panel["rows"]["29"]["note"].text(), "")
-
-    def test_what_it_says_about_the_optimum(self):
-        self.assertEqual(_optimum_note(12, 15),
-                         "Optimal interval is 3 electrodes less frequent.")
 
 
 if __name__ == "__main__":
@@ -520,6 +512,39 @@ class TestTheTabCanBeMadeShorter(_Tab):
         self.assertLess(MIN_PLOT_HEIGHT, 200)
 
 
+class TestTheHistoryAtTheFootOfThePage(_Tab):
+    """The same rate line the adaptive tab draws, under the analysis."""
+
+    def test_the_whole_page_scrolls(self) -> None:
+        """There is more here than a laptop screen holds now, and a card half
+        off the bottom is a card nobody reads."""
+        self.assertTrue(self.tab.page.widgetResizable())
+        self.tab.resize(1200, 500)
+        self.assertGreater(self.tab.page.widget().minimumSizeHint().height(),
+                           self.tab.page.viewport().height())
+
+    def test_it_draws_the_vats_it_is_given(self) -> None:
+        self.tab.show_history([VatSampling(vat="28", interval=25, floor=6,
+                                           ceiling=35, recent=("good",) * 3,
+                                           history=(25, 25, 8))])
+        self.assertEqual(self.tab.histories.timelines["28"].track._values,
+                         (25, 25, 8))
+
+    def test_the_rate_only_not_the_evidence(self) -> None:
+        """The ticks are the adaptive method's argument; this tab argues from
+        run lengths and shares only the rate itself."""
+        self.tab.show_history([VatSampling(vat="28", history=(25,),
+                                           recent=("good",))])
+        row = self.tab.histories.timelines["28"]
+        self.assertFalse(row.strip.isVisibleTo(row))
+
+    def test_it_keeps_a_height_worth_reading(self) -> None:
+        """Three charts sharing a fixed height, rather than taking whatever
+        is going: inside a scrolling page that would grow the page."""
+        self.assertEqual(self.tab.histories.minimumHeight(), HISTORY_HEIGHT)
+        self.assertEqual(self.tab.histories.maximumHeight(), HISTORY_HEIGHT)
+
+
 class TestTheIntervalsComeFromTheDatabase(_Tab):
     """They used to be a file on one machine. Now both applications read them.
 
@@ -544,6 +569,21 @@ class TestTheIntervalsComeFromTheDatabase(_Tab):
         self.stored = {"28": 17}
         panel = self._panels()[0]
         self.assertEqual(panel["rows"]["28"]["spin"].value(), 17)
+
+    def test_the_wheel_cannot_change_a_rate(self) -> None:
+        """Reaching for the panel's scrollbar used to retune the whole plant."""
+        from PyQt6.QtCore import QPoint, QPointF, Qt
+        from PyQt6.QtGui import QWheelEvent
+
+        spin = self._panels()[0]["rows"]["28"]["spin"]
+        before = spin.value()
+        wheel = QWheelEvent(QPointF(5, 5), QPointF(5, 5), QPoint(0, 0),
+                            QPoint(0, 120), Qt.MouseButton.NoButton,
+                            Qt.KeyboardModifier.NoModifier,
+                            Qt.ScrollPhase.NoScrollPhase, False)
+        spin.wheelEvent(wheel)
+        self.assertEqual(spin.value(), before)
+        self.assertFalse(wheel.isAccepted())
 
     def test_turning_the_box_saves_it(self) -> None:
         self._panels()
