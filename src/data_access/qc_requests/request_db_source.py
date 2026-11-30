@@ -27,7 +27,7 @@ def load_requests(session) -> dict[str, str]:
 
 
 def load_request_details(session) -> dict[str, dict]:
-    """``{electrode: {state, requested, coupons}}`` for every request.
+    """``{electrode: {state, kind, requested, coupons}}`` for every request.
 
     One read for everything a request says about itself, rather than one per
     column as the screen grows: the state, when it was asked for, and what it
@@ -47,6 +47,10 @@ def load_request_details(session) -> dict[str, dict]:
         if electrode and state:
             requests[electrode] = {
                 "state": state,
+                # Why it was asked for: an interval coming round, a failure
+                # nearby, or somebody asking by hand. The sampling rule reads
+                # it to tell a routine test from a containment one.
+                "kind": str(row.get("kind") or "").strip(),
                 "requested": str(row.get("created_at_utc") or ""),
                 # Absent before 008, which reads as nothing recorded.
                 "coupons": str(row.get("coupons") or ""),

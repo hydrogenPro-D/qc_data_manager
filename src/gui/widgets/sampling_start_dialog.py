@@ -44,26 +44,10 @@ _QUESTION_STYLE = ("color: #1F1F1F; font-size: 13px; font-weight: 700;"
                    "background: transparent; border: none;")
 
 
-def interval_suffix(intervals: dict) -> str:
-    """How far a full interval is, for the end of that option's own line.
-
-    In the label rather than under it: a reader choosing between the two wants
-    the actual figure, and there are three of them at most.
-    """
-    figures = {str(vat): int(value) for vat, value in (intervals or {}).items()}
-    if not figures:
-        return ""
-    distinct = set(figures.values())
-    if len(distinct) == 1:
-        return f" (one in every {distinct.pop()})"
-    listed = ", ".join(f"{vat} every {figures[vat]}" for vat in sorted(figures))
-    return f" ({listed})"
-
-
 class SamplingStartDialog(QDialog):
     """Ask where the count starts, and answer with ``start_now``."""
 
-    def __init__(self, parent=None, intervals: dict | None = None) -> None:
+    def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.start_now: bool | None = None
         self.setWindowTitle(TITLE)
@@ -71,7 +55,9 @@ class SamplingStartDialog(QDialog):
         self.setStyleSheet("QDialog { background-color: #FFFFFF; }")
 
         self.first = QRadioButton(FIRST_LABEL)
-        self.after = QRadioButton(INTERVAL_LABEL + interval_suffix(intervals))
+        # No figure beside it. Each vat has its own interval, so a single
+        # number here would be right for one vat and wrong for the others.
+        self.after = QRadioButton(INTERVAL_LABEL)
         for button in (self.first, self.after):
             button.setStyleSheet(_RADIO_STYLE)
         # Grouped explicitly, for the reason the range dialog gives: left to

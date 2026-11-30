@@ -11,12 +11,24 @@ strip.
 
 from __future__ import annotations
 
-from PyQt6.QtWidgets import QComboBox, QDateEdit
+from PyQt6.QtWidgets import QComboBox, QDateEdit, QSpinBox
 from PyQt6.QtCore import QEvent
 
 
 class NoScrollComboBox(QComboBox):
     """A QComboBox that ignores mouse wheel scrolling."""
+
+    def wheelEvent(self, event: QEvent) -> None:  # noqa: N802 (Qt naming)
+        event.ignore()
+
+
+class NoScrollSpinBox(QSpinBox):
+    """A QSpinBox that ignores mouse wheel scrolling.
+
+    The sampling intervals sit in a scrolling panel, and a figure the whole
+    plant is tested against is not something to change by brushing past it.
+    The arrows and typing both still work.
+    """
 
     def wheelEvent(self, event: QEvent) -> None:  # noqa: N802 (Qt naming)
         event.ignore()

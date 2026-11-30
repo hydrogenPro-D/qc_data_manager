@@ -60,7 +60,37 @@
     "default_range": {
       "from": 13900,
       "to": "newest"
-    }
+    },
+    "_adaptive_ladder": "The adaptive method's rungs. 'floor' is where every freshly dumped vat starts, 'memory_tests' how many recent tested verdicts it judges by, and each band is one stage of a bath's life: the amp hours it reaches up to (null on the last, which has no end), the widest interval allowed in it, what a passing test multiplies the interval by, and how many remembered failures take it back to the floor. The rungs in between are derived by halving, so changing a ceiling moves them with it. See docs/adaptive_sampling.md.",
+    "adaptive_ladder": {
+      "floor": 8,
+      "memory_tests": 8,
+      "bands": [
+        {
+          "name": "new",
+          "up_to_amp_hours": 100000,
+          "ceiling": 20,
+          "release": 1.2,
+          "failures_to_floor": 2
+        },
+        {
+          "name": "settled",
+          "up_to_amp_hours": 600000,
+          "ceiling": 30,
+          "release": 1.5,
+          "failures_to_floor": 3
+        },
+        {
+          "name": "tired",
+          "up_to_amp_hours": null,
+          "ceiling": 30,
+          "release": 1.25,
+          "failures_to_floor": 2
+        }
+      ]
+    },
+    "_preview_production_history": "Draw the adaptive tab from the production database's electrodes while the app itself runs against this one. For judging the tab on real history from a test build. It reads and never writes. Set false on production.",
+    "preview_production_history": false
   },
   "qc_requests": {
     "_request_window_days": "How far back QC may ask production for an electrode. Production Data Manager lists the last 30 days of finished electrodes, so an older one has no row there to answer on. Their number: keep it in step with @window_days in sql/qc_requests/011.",

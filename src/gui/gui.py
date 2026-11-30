@@ -22,11 +22,12 @@ import qtawesome as qta
 
 from src.app_version import UNKNOWN, current_version
 from src.data_access import app_config, build_backend
+from src.data_access.sampling import production_history
 from src.data_access.qc_requests.request_columns import (AWAITING_QC,
                                                          KIND_MANUAL)
 from .electrodes_gui import ElectrodesWidget
 from .qc_board_gui import QcBoardWidget
-from .sampling_gui import QcSamplingWidget
+from .sampling_tabs import QcSamplingTabs
 from .sem_edx_gui import SemEdxWidget
 from .poll_worker import BackgroundJob, DeferredLoad, PollWorker
 from .widgets.no_wheel_tabs import NoWheelTabWidget
@@ -236,11 +237,27 @@ class MainWindow(QMainWindow):
         # the request rules read them too. The switch in particular has to be
         # there rather than here, because the rule runs in the database and
         # Production Data Manager calls it as well.
-        self.sampling_widget = QcSamplingWidget(
+        self.sampling_widget = QcSamplingTabs(
             get_intervals=self.backend.get_sampling_intervals,
             on_interval_changed=self.backend.set_sampling_interval,
             get_switch=self.backend.get_sampling_switch,
-            on_switch_changed=self.backend.set_sampling_switch)
+            on_switch_changed=self.backend.set_sampling_switch,
+            # Both stored, so a choice survives a restart and the machine
+            # next to this one reads the same one. See qc_requests 017 and 018.
+            get_auto=self.backend.get_vat_auto,
+            on_auto_changed=self._set_adaptive_auto,
+            get_method=self.backend.get_sampling_method,
+            on_method_changed=self._set_sampling_method,
+            # Which tests a failure asked for, so the rule does not read its
+            # own containment back as evidence about the vat. From the database
+            # this application writes to, which on a test build drawing
+            # production's history is not the one the strip came from: the
+            # probes are then simply not known, and they draw as ordinary
+            # tests. See production_history, which is a preview either way.
+            get_probes=self.backend.get_probe_electrodes,
+            # What the rate line is drawn from, and the only thing it is
+            # drawn from: the figures that were actually set. See 019.
+            get_history=self.backend.get_interval_history)
         self.sampling_widget.show_loading()
         self.sampling_widget.reload_intervals()
         self.sampling_widget.reload_switch()
@@ -291,6 +308,15 @@ class MainWindow(QMainWindow):
             "electrodes": self.backend.get_metadata,
             "sem_edx": self.backend.get_all_sem_edx,
             "vats": self.backend.load_vats,
+            # A second connection, to the real plant, so the adaptive tab can
+            # be judged on real history from a test build. Reads only, and
+            # answers None where it is switched off or out of reach.
+            "production_history": production_history.load,
+            # How many amp hours each bath has taken since it was dumped,
+            # which is what picks the band the adaptive rule works in. Cached
+            # in the backend, so re-asking on the sweep costs nothing until it
+            # goes stale. See bath_age.
+            "bath_ages": self.backend.get_vat_ages,
         })
         self._deferred_worker.moveToThread(self._poll_thread)
         self.deferred_requested.connect(self._deferred_worker.run)
@@ -331,6 +357,11 @@ class MainWindow(QMainWindow):
         # wrong answer.
         for key in ("vats", "electrodes", "sem_edx"):
             self.deferred_requested.emit(key)
+        # Last, behind everything the window needs: it opens a database of its
+        # own and nothing waits on it.
+        if app_config.preview_production_history():
+            self.deferred_requested.emit("production_history")
+        self.deferred_requested.emit("bath_ages")
 
         self._auto_refresh_timer = QTimer(self)
         self._auto_refresh_timer.setInterval(app_config.auto_refresh_interval_ms())
@@ -375,6 +406,22 @@ class MainWindow(QMainWindow):
         # cannot be handed to somebody else's callback.
         self._background_done.append(None)
         self.background_requested.emit(self.backend.raise_outstanding_requests)
+        # On the same minute, since a dump registered while the app is open
+        # moves the band the adaptive rule works in. The backend answers from
+        # its cache until that goes stale, so this is one signal, not a query.
+        self.deferred_requested.emit("bath_ages")
+
+    def _set_adaptive_auto(self, vat: str, on: bool) -> None:
+        """Record that one vat may adjust its own interval, or may not.
+
+        Written where both applications and the machine next door can read it:
+        this switch moves the rate for the whole line, not for this window.
+        """
+        self.backend.set_vat_auto(str(vat), bool(on))
+
+    def _set_sampling_method(self, method: str) -> None:
+        """Record which method owns the interval, for the whole line."""
+        self.backend.set_sampling_method(str(method))
 
     def _repair_stale_statuses(self) -> None:
         """Let the database catch up with what this window is showing.
@@ -694,6 +741,17 @@ class MainWindow(QMainWindow):
         # it never recovered.
         self._awaiting.discard(key)
         try:
+            if key == "bath_ages":
+                # Empty is an answer: every vat then reads as an unknown age,
+                # which the rule treats as the most fragile bath.
+                self.sampling_widget.set_bath_ages(result or {})
+                return
+            if key == "production_history":
+                # None is the ordinary answer on a build with no production to
+                # read, and the tab goes on drawing its own frame.
+                if result is not None:
+                    self.sampling_widget.set_history_frame(result)
+                return
             if key == "electrodes":
                 if result is None:
                     self.electrodes_widget.hide_loading()
