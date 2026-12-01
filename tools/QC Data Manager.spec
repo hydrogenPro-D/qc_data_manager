@@ -6,7 +6,21 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[('../assets/app_icon.ico', 'assets'),
-           ('../assets/app_icon.png', 'assets')],
+           ('../assets/app_icon.png', 'assets'),
+           # The crack model's data, next to its own module: predict.py finds
+           # them with Path(__file__).parent, so they have to land on that
+           # exact path inside the bundle. The weights are 85 MB and are
+           # git-ignored, so a clone without them builds an app that falls
+           # back to downloading from the hub, which an operator machine
+           # cannot do. Check they are there before releasing.
+           ('../src/data_access/sem_edx/crack_model/crack_score.joblib',
+            'src/data_access/sem_edx/crack_model'),
+           ('../src/data_access/sem_edx/crack_model/crack_score.json',
+            'src/data_access/sem_edx/crack_model'),
+           ('../src/data_access/sem_edx/crack_model/selftest_expected.json',
+            'src/data_access/sem_edx/crack_model'),
+           ('../src/data_access/sem_edx/crack_model/weights',
+            'src/data_access/sem_edx/crack_model/weights')],
     hiddenimports=['PyQt6.QtCore', 'PyQt6.QtGui', 'PyQt6.QtWidgets'],
     hookspath=[],
     hooksconfig={},

@@ -13,3 +13,6 @@ driver/
 data/examples/
 qc_sampling_script/current_intervals.json
 config/sampling_intervals.json
+
+# The DINOv2 weights, 85 MB. Ships with the release artifact, not in git.
+src/data_access/sem_edx/crack_model/weights/
