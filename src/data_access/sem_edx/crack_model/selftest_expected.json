@@ -1,0 +1,19 @@
+{
+  "cropped_shape": [
+    1802,
+    2560
+  ],
+  "crop_note": "",
+  "n_tiles": 20,
+  "tile_shape": [
+    512,
+    512
+  ],
+  "n_features": 1152,
+  "features_mean": 1.3409,
+  "features_std": 2.3564,
+  "features_probe": -0.8522,
+  "raw_score": 0.0071,
+  "score": 0.0071,
+  "model_id": "dino_small@2026-11-26+77f0de0c"
+}

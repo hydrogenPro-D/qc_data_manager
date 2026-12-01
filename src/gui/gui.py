@@ -8,6 +8,7 @@ here, which is what keeps them testable with fakes.
 """
 
 import sys
+import threading
 from collections import deque
 
 from PyQt6.QtWidgets import (
@@ -23,6 +24,7 @@ import qtawesome as qta
 from src.app_version import UNKNOWN, current_version
 from src.data_access import app_config, build_backend
 from src.data_access.sampling import production_history
+from src.data_access.sem_edx import crack_scoring
 from src.data_access.qc_requests.request_columns import (AWAITING_QC,
                                                          KIND_MANUAL)
 from .electrodes_gui import ElectrodesWidget
@@ -211,6 +213,11 @@ class MainWindow(QMainWindow):
             on_update_measurements=self.backend.update_sem_edx_measurements,
             on_delete_sample=self.backend.delete_sem_edx_sample,
             on_list_images=self.backend.list_sem_edx_images,
+            # What the crack model made of a capture last time, so the panel
+            # beside a sample does not spend five seconds a capture working
+            # out a number it already has. See qc_data 022.
+            on_get_crack_scores=self.backend.get_crack_scores,
+            on_crack_scored=self.backend.save_crack_score,
             # What is still sitting in the images library unimported, so the
             # operator picks from a list rather than navigating to it.
             on_list_import_candidates=self.backend.sem_edx_import_candidates,
@@ -362,6 +369,17 @@ class MainWindow(QMainWindow):
         if app_config.preview_production_history():
             self.deferred_requested.emit("production_history")
         self.deferred_requested.emit("bath_ages")
+        # THE CRACK MODEL, BUILT WHILE NOBODY IS WAITING. Eight of the twelve
+        # seconds a first score costs are DINOv2 being assembled, and it is
+        # kept for the life of the process, so doing it now means the first
+        # SEM sample somebody opens pays four seconds instead of twelve.
+        #
+        # A plain thread rather than the deferred worker: that one shares the
+        # poll thread, and ten seconds of torch on it would hold up every
+        # watermark poll and every background save queued behind it. This
+        # touches no Qt and nothing waits on it, so it needs none of that.
+        threading.Thread(target=crack_scoring.warm_up, daemon=True,
+                         name="crack-model-warm-up").start()
 
         self._auto_refresh_timer = QTimer(self)
         self._auto_refresh_timer.setInterval(app_config.auto_refresh_interval_ms())

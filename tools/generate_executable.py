@@ -46,6 +46,17 @@ EXECUTABLE_FOLDER = DIST_PATH / EXECUTABLE_NAME
 CONNECTION_FILE = CONFIG_FOLDER / "db_connection.json"
 VERSION_FILE = CONFIG_FOLDER / "version.json"
 ASSETS_FOLDER = PROJECT_ROOT / "assets"
+# The crack model's data files, which PyInstaller does not pick up on its own:
+# they are data, not imports. They have to land next to the module inside the
+# bundle, because predict.py finds them with Path(__file__).parent.
+MODEL_PACKAGE = "src/data_access/sem_edx/crack_model"
+MODEL_FOLDER = PROJECT_ROOT / MODEL_PACKAGE
+MODEL_DATA = ("crack_score.joblib", "crack_score.json",
+              "selftest_expected.json", "weights")
+# 85 MB, git-ignored, and the one piece a fresh clone will not have. Without
+# it the app falls back to downloading DINOv2 from the hub, which an operator
+# machine cannot do, so the build stops rather than shipping that.
+MODEL_WEIGHTS = MODEL_FOLDER / "weights" / "dinov2_vit_small.safetensors"
 # Shipped as data as well as burnt into the exe: the .ico is what Windows shows
 # on the taskbar, the .png is what anything scaling the artwork wants.
 ASSET_FILES = ("app_icon.ico", "app_icon.png")
@@ -296,6 +307,14 @@ def _bootstrap_spec() -> None:
         asset = ASSETS_FOLDER / name
         if asset.exists():
             command.extend(["--add-data", f"{asset}{os.pathsep}assets"])
+    for name in MODEL_DATA:
+        source = MODEL_FOLDER / name
+        if source.exists():
+            # The weights are a folder, the rest are files; PyInstaller takes
+            # the destination the same way for both.
+            inside = (f"{MODEL_PACKAGE}/{name}" if source.is_dir()
+                      else MODEL_PACKAGE)
+            command.extend(["--add-data", f"{source}{os.pathsep}{inside}"])
     command.append(str(ENTRY_SCRIPT))
     _run_pyinstaller(command)
 
@@ -315,6 +334,12 @@ def build_executable() -> None:
         raise FileNotFoundError(
             f"config/config.json is missing — the app cannot run without it: "
             f"{CONFIG_FOLDER / 'config.json'}"
+        )
+    if not MODEL_WEIGHTS.exists():
+        raise FileNotFoundError(
+            f"The crack model's DINOv2 weights are missing, so the SEM "
+            f"classification would try to download them on a machine that "
+            f"cannot: {MODEL_WEIGHTS}"
         )
 
     suggested = str(_read_connection_file().get("DB_DATABASE", ""))

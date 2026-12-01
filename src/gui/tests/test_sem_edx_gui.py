@@ -623,7 +623,11 @@ class TestSemEdxWidget(unittest.TestCase):
 
 
 class TestImageViewer(unittest.TestCase):
-    """Paging stops at the ends rather than wrapping."""
+    """Paging stops at the ends rather than wrapping.
+
+    The picture and its buttons live in CaptureBrowser now, which the
+    import window is built from as well.
+    """
 
     @staticmethod
     def _viewer(count: int) -> SemImageViewerDialog:
@@ -633,44 +637,44 @@ class TestImageViewer(unittest.TestCase):
 
     def test_it_opens_on_the_first_capture(self) -> None:
         viewer = self._viewer(3)
-        self.assertFalse(viewer.previous_button.isEnabled())
-        self.assertTrue(viewer.next_button.isEnabled())
+        self.assertFalse(viewer.browser.previous_button.isEnabled())
+        self.assertTrue(viewer.browser.next_button.isEnabled())
 
     def test_the_middle_can_go_either_way(self) -> None:
         viewer = self._viewer(3)
-        viewer._step(1)
-        self.assertTrue(viewer.previous_button.isEnabled())
-        self.assertTrue(viewer.next_button.isEnabled())
+        viewer.browser.step(1)
+        self.assertTrue(viewer.browser.previous_button.isEnabled())
+        self.assertTrue(viewer.browser.next_button.isEnabled())
 
     def test_the_last_capture_closes_next(self) -> None:
         viewer = self._viewer(3)
-        viewer._step(1)
-        viewer._step(1)
-        self.assertTrue(viewer.previous_button.isEnabled())
-        self.assertFalse(viewer.next_button.isEnabled())
+        viewer.browser.step(1)
+        viewer.browser.step(1)
+        self.assertTrue(viewer.browser.previous_button.isEnabled())
+        self.assertFalse(viewer.browser.next_button.isEnabled())
 
     def test_stepping_past_the_end_stays_put(self) -> None:
         viewer = self._viewer(3)
         for _ in range(5):
-            viewer._step(1)
-        self.assertEqual(viewer._index, 2)
+            viewer.browser.step(1)
+        self.assertEqual(viewer.browser._index, 2)
 
     def test_stepping_before_the_start_stays_put(self) -> None:
         viewer = self._viewer(3)
         for _ in range(5):
-            viewer._step(-1)
-        self.assertEqual(viewer._index, 0)
+            viewer.browser.step(-1)
+        self.assertEqual(viewer.browser._index, 0)
 
     def test_a_single_capture_has_both_buttons_shut(self) -> None:
         viewer = self._viewer(1)
-        self.assertFalse(viewer.previous_button.isEnabled())
-        self.assertFalse(viewer.next_button.isEnabled())
+        self.assertFalse(viewer.browser.previous_button.isEnabled())
+        self.assertFalse(viewer.browser.next_button.isEnabled())
 
     def test_no_captures_at_all(self) -> None:
         viewer = SemImageViewerDialog(None, title="B14200", images=[])
-        self.assertFalse(viewer.previous_button.isEnabled())
-        self.assertFalse(viewer.next_button.isEnabled())
-        viewer._step(1)          # must not raise
+        self.assertFalse(viewer.browser.previous_button.isEnabled())
+        self.assertFalse(viewer.browser.next_button.isEnabled())
+        viewer.browser.step(1)          # must not raise
 
 
 class TestTheResultIsChosen(unittest.TestCase):

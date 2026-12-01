@@ -29,6 +29,7 @@ from pathlib import Path
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QFrame, QDialog,
+    QSizePolicy,
     QPushButton, QScrollArea, QLineEdit, QFileDialog, QListWidget,
     QListWidgetItem, QTableWidget, QTableWidgetItem, QApplication,
     QStyledItemDelegate, QProgressBar,
@@ -50,6 +51,8 @@ from .styles.button_styles import (
 )
 from .styles.input_styles import COMBO_BOX_STYLE, INPUT_FIELD_STYLE
 from .styles.tab_styles import create_styled_container_layout, PLOT_TABS_STYLE
+from .widgets.capture_browser import CaptureBrowser
+from .widgets.crack_score_panel import CrackScorePanel
 from .widgets.data_table_widget import DataTableWidget, CellStyle
 from .widgets.table_delegates import (RowFlasher, RowHighlight,
                                       RowHighlightDelegate)
@@ -231,6 +234,31 @@ IMAGE_BUTTON_MISSING_STYLE = """
 # "nothing chosen" rather than on Fine, which would make the mildest result
 # the one a distracted operator saves by accident.
 NO_RESULT = "Not set"
+
+# How tall the model panel may insist on being inside the import dialog, and
+# how big a capture it may show. Smaller than the sample window's on both
+# counts: this dialog already carries a summary, four fields and two rows of
+# buttons, and the panel is a second opinion on a box being filled in rather
+# than the thing being looked at. Anything below the verdict scrolls.
+# The import dialog puts the capture BESIDE the figures rather than above
+# The form down the left of the import window. Narrow on purpose: a zoom is
+# four characters, a result is chosen from five, and every pixel the form
+# keeps is one the capture does not get.
+FIELDS_WIDTH = 290
+ZOOM_WIDTH = 96
+RESULT_WIDTH = 230
+# How big that window opens. Capped so it does not sprawl across a wide
+# monitor, and never wider than the screen it is on: Qt does not shrink a
+# window whose layout wants more than there is, it draws it off the edge,
+# which is how the model's column kept ending up half visible.
+# Between the things the summary says, on the one line it gets.
+SUMMARY_JOIN = "     ·     "
+IMPORT_PANEL_HEIGHT = 320
+IMPORT_WIDEST = 1460
+# Lowered by what the margins gave back, so the saving is a shorter window
+# rather than a taller picture.
+IMPORT_TALLEST = 745
+SCREEN_MARGIN = 120
 
 
 def result_box(current: str = "") -> NoScrollComboBox:
@@ -456,8 +484,35 @@ class _NoDismiss(QObject):
                 and event.key() == Qt.Key.Key_Escape)
 
 
+def import_controls(done: int, total: int, on_cancel) -> list:
+    """The Cancel an import always carries, and the progress a batch does.
+
+    Returned loose so a dialog with a button row of its own can take them into
+    it rather than growing a second row underneath.
+    """
+    out = []
+    if total > 1 and done > 0:
+        label = QLabel(f"Importing {done} of {total}")
+        label.setStyleSheet(IMPORT_PROGRESS_LABEL_STYLE)
+        bar = QProgressBar()
+        bar.setFixedHeight(8)
+        bar.setTextVisible(False)
+        bar.setRange(0, total)
+        bar.setValue(done)
+        bar.setStyleSheet(IMPORT_PROGRESS_STYLE)
+        bar.setFixedWidth(160)
+        out.extend((label, bar))
+
+    cancel = QPushButton("Cancel import")
+    cancel.setMinimumHeight(30)
+    cancel.setStyleSheet(SECONDARY_BUTTON_STYLE)
+    cancel.clicked.connect(on_cancel)
+    out.append(cancel)
+    return out
+
+
 def import_footer(done: int, total: int, on_cancel) -> QWidget:
-    """The strip along the bottom of every dialog an import raises.
+    """The strip along the bottom of a dialog with no button row of its own.
 
     Carries the Cancel, always, because nothing else can dismiss these now.
     The count and the bar come along only for a batch: reporting "1 of 1" says
@@ -470,28 +525,10 @@ def import_footer(done: int, total: int, on_cancel) -> QWidget:
         "#importFooter { border-top: 1px solid #E5E7EB; background: transparent; }")
     row = QHBoxLayout(strip)
     row.setSpacing(10)
-
-    if total > 1 and done > 0:
-        label = QLabel(f"Importing {done} of {total}")
-        label.setStyleSheet(IMPORT_PROGRESS_LABEL_STYLE)
-        bar = QProgressBar()
-        bar.setFixedHeight(8)
-        bar.setTextVisible(False)
-        bar.setRange(0, total)
-        bar.setValue(done)
-        bar.setStyleSheet(IMPORT_PROGRESS_STYLE)
-        row.addWidget(label, 0)
-        row.addWidget(bar, 1)
-    else:
-        row.addStretch(1)
-
-    cancel = QPushButton("Cancel import")
-    cancel.setMinimumHeight(30)
-    cancel.setStyleSheet(SECONDARY_BUTTON_STYLE)
-    cancel.clicked.connect(on_cancel)
-    row.addWidget(cancel, 0)
+    row.addStretch(1)
+    for widget in import_controls(done, total, on_cancel):
+        row.addWidget(widget, 0)
     return strip
-
 
 @contextmanager
 def asking():
@@ -1190,7 +1227,7 @@ class ImportSummaryDialog(QDialog):
                  ask_operator: bool = False, error: bool = False,
                  zoom_hint: str = "", allow_back: bool = False,
                  operator_hint: str = "", note_hint: str = "",
-                 comment_hint: str = "") -> None:
+                 comment_hint: str = "", images=()) -> None:
         super().__init__(parent)
         self.operator: str = ""
         self.zoom: str = ""
@@ -1198,6 +1235,8 @@ class ImportSummaryDialog(QDialog):
         self.comment: str = ""
         # Set when the operator wants to answer the capture question again.
         self.back = False
+        # Opened at a size of its own once, on the first show.
+        self._opened_wide = False
 
         self.setWindowTitle(title)
         self.setMinimumWidth(560)
@@ -1207,14 +1246,29 @@ class ImportSummaryDialog(QDialog):
         rows = QWidget()
         rows_layout = QVBoxLayout()
         rows_layout.setContentsMargins(0, 0, 0, 0)
-        rows_layout.setSpacing(6)
-        for line in (lines or ["Nothing to report."]):
-            row = QLabel(f"•  {line}")
+        ROW_GAP = 6
+        rows_layout.setSpacing(ROW_GAP)
+        written = []
+        # ONE LINE WHEN THERE IS A CAPTURE TO SHOW. The confirm window has a
+        # tight height budget: every row the summary takes is a row off the
+        # picture the result is being chosen from, and "Sample: B15685, top
+        # right" beside "Electrode type: Cathode" reads perfectly well on one.
+        said = list(lines or ["Nothing to report."])
+        if ask_operator and len(said) > 1:
+            said = [SUMMARY_JOIN.join(said)]
+        for line in said:
+            row = QLabel(f"•  {line}" if not ask_operator else line)
             row.setWordWrap(True)
             row.setStyleSheet(
-                "color: #1F1F1F; font-size: 13px; background-color: #F9FAFB;"
-                "border: 1px solid #E4E4E4; border-radius: 6px; padding: 8px 10px;")
+                f"color: #1F1F1F; font-size: {12 if ask_operator else 13}px;"
+                "background-color: #F9FAFB; border: 1px solid #E4E4E4;"
+                f"border-radius: 6px; padding: {5 if ask_operator else 8}px 10px;")
             rows_layout.addWidget(row)
+            written.append(row)
+        # The stretch keeps the lines their own height: without it they grow to
+        # fill whatever the box is, and a two line summary becomes two fat grey
+        # slabs. The box is then sized to the lines below, so there is nothing
+        # for the stretch to fill and no empty band under them either.
         rows_layout.addStretch(1)
         rows.setLayout(rows_layout)
 
@@ -1223,17 +1277,46 @@ class ImportSummaryDialog(QDialog):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setStyleSheet("QScrollArea { border: none; }" + SLIM_SCROLLBAR_STYLE)
         scroll.setWidget(rows)
-        scroll.setMinimumHeight(110)
+        # AS TALL AS THE LINES IN IT, up to a limit. A floor of 110 meant a
+        # two line summary carried an empty band under it, and beside a model
+        # panel the stretch below made that band bigger still. Measured from
+        # the labels themselves: the container's hint includes the stretch and
+        # the scroll area's own is a few pixels, and neither is the answer.
         scroll.setMaximumHeight(320)
+        # Measured once the dialog is laid out, in showEvent. A word wrapped
+        # label's sizeHint assumes a narrow column and reports two lines for
+        # what will be one, so measuring now leaves a grey band under the
+        # summary that is as tall as the lines it is under.
+        self._summary, self._summary_rows, self._summary_gap = (
+            scroll, written, ROW_GAP)
 
         self.operator_input: QLineEdit | None = None
         self.zoom_input: QLineEdit | None = None
         self.note_input: NoScrollComboBox | None = None
         self.comment_input: QLineEdit | None = None
         body = QVBoxLayout()
-        body.setContentsMargins(20, 16, 20, 16)
-        body.setSpacing(12)
-        body.addWidget(scroll, 1)
+        # TIGHTER WHEN THERE IS A CAPTURE IN HERE. Every millimetre of margin
+        # is a millimetre off the picture the result is being chosen from, and
+        # this window has a summary, a form, an image and a verdict to hold.
+        if ask_operator and images:
+            body.setContentsMargins(16, 10, 16, 12)
+            body.setSpacing(8)
+        else:
+            body.setContentsMargins(20, 16, 20, 16)
+            body.setSpacing(12)
+        body.addWidget(scroll, 0)
+        # THE SAME WINDOW AS THE IMAGE VIEWER, with the form added down the
+        # left: choosing a result is the same act as looking at a capture, so
+        # it is the same picture at the same size with the same buttons under
+        # it, and the model's reading in the same place on the right.
+        self.browser = CaptureBrowser(images=images) if (ask_operator and images) else None
+        # A short floor: this panel shows no capture of its own, so it needs
+        # room for the scale and the verdict and nothing more. The 640 the
+        # sample window asks for would set the height of this whole window
+        # and push it off the bottom of the screen.
+        self.model_panel = (CrackScorePanel(show_operator=False,
+                                            min_height=IMPORT_PANEL_HEIGHT)
+                            if self.browser is not None else None)
 
         if ask_operator:
             self.operator_input = self._field("", self._on_accept)
@@ -1245,8 +1328,10 @@ class ImportSummaryDialog(QDialog):
             # anything is typed, taking the answer with it.
             self.zoom_input = self._field("", self._on_accept)
             self.zoom_input.setText(zoom_hint)
+            self.zoom_input.setFixedWidth(ZOOM_WIDTH)
             # Chosen, not typed, and the same five the sample window offers.
             self.note_input = result_box(note_hint)
+            self.note_input.setMaximumWidth(RESULT_WIDTH)
             # Under the result, and never required: the five say what the plate
             # is, this says whatever else was seen down the microscope.
             self.comment_input = self._field("anything else worth recording",
@@ -1269,7 +1354,36 @@ class ImportSummaryDialog(QDialog):
                     self._caption(COLUMN_DISPLAY_NAMES[str(column)]),
                     2 + row * 2, 0, 1, 2)
                 fields.addWidget(widget, 3 + row * 2, 0, 1, 2)
-            body.addLayout(fields)
+            if self.browser is None:
+                body.addLayout(fields)
+            else:
+                # THE FIELDS KEEP THEIR OWN HEIGHT AND WIDTH. A grid handed a
+                # column bigger than it needs spreads its rows to fill it, and
+                # a zoom is four characters: every pixel the form keeps is one
+                # the capture does not get.
+                column = QWidget()
+                column.setFixedWidth(FIELDS_WIDTH)
+                stacked = QVBoxLayout(column)
+                stacked.setContentsMargins(0, 0, 0, 0)
+                stacked.setSpacing(0)
+                stacked.addLayout(fields, 0)
+                stacked.addStretch(1)
+
+                beside = QHBoxLayout()
+                beside.setContentsMargins(0, 0, 0, 0)
+                beside.setSpacing(14)
+                beside.addWidget(column, 0)
+                beside.addWidget(self.browser, 3)
+                beside.addWidget(self.model_panel, 1)
+                body.addLayout(beside, 1)
+
+                self.browser.focused.connect(self.model_panel.focus_on)
+                self.model_panel.score(images, note_hint)
+                self.model_panel.show_captures([])
+                self.model_panel.focus_on(self.browser.current())
+                # Redrawn as the operator changes their mind, so the distance
+                # it reports is against what is in the box right now.
+                self.note_input.currentTextChanged.connect(self._on_note)
 
         self.ok_button = QPushButton("OK")
         self.ok_button.setMinimumHeight(38)
@@ -1304,11 +1418,20 @@ class ImportSummaryDialog(QDialog):
         buttons.addStretch(1)
         buttons.addWidget(self.ok_button, 0)
         body.addLayout(buttons, 0)
+        # Offered to whoever seals this dialog, so the import's own Cancel
+        # joins this row rather than arriving as a second bar underneath it.
+        # See _prepare_dialog.
+        self.buttons_row = buttons
 
         layout = QVBoxLayout()
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        layout.addWidget(build_header("⚠️" if error else "✅", title, colour), 0)
+        header = build_header("⚠️" if error else "✅", title, colour)
+        if ask_operator and images:
+            # The band says what the title bar above it already says, so in
+            # the window with a capture in it the band is a thin one.
+            header.layout().setContentsMargins(20, 6, 20, 6)
+        layout.addWidget(header, 0)
         layout.addLayout(body, 1)
         self.setLayout(layout)
 
@@ -1361,6 +1484,46 @@ class ImportSummaryDialog(QDialog):
         field.setStyleSheet(INPUT_FIELD_STYLE)
         field.returnPressed.connect(on_return)
         return field
+
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        """Shrink the summary onto its lines, and open wide enough to judge
+        a capture by.
+
+        THE CAPTURE IS WHY THIS WINDOW EXISTS: a result is being chosen from
+        it. Left at its layout's own size the picture was a postage stamp
+        beside a form, so the window opens at most of the screen, as the
+        image viewer does, and the capture takes everything the form and the
+        figures do not.
+        """
+        super().showEvent(event)
+        if self.browser is not None and not self._opened_wide:
+            self._opened_wide = True
+            room = self.screen().availableGeometry()
+            self.resize(min(IMPORT_WIDEST, room.width() - SCREEN_MARGIN),
+                        min(IMPORT_TALLEST, room.height() - SCREEN_MARGIN))
+            # AND PUT IT WHERE IT FITS. A dialog opens centred on the window
+            # that raised it, so one almost as wide as the screen hangs off
+            # the right hand edge and takes the model's column with it.
+            frame = self.frameGeometry()
+            frame.moveCenter(room.center())
+            self.move(frame.topLeft())
+        rows = getattr(self, "_summary_rows", None)
+        if not rows:
+            return
+        tall = (sum(row.height() for row in rows)
+                + self._summary_gap * (len(rows) - 1) + 4)
+        self._summary.setFixedHeight(min(tall, 320))
+
+    def _on_note(self, note: str) -> None:
+        """Redraw the model's comparison against the result now chosen."""
+        if self.model_panel is not None:
+            self.model_panel.set_note(chosen_result(self.note_input))
+
+    def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        """Let the model go. The import is not waiting on it."""
+        if self.model_panel is not None:
+            self.model_panel.stop()
+        super().closeEvent(event)
 
     def _on_accept(self) -> None:
         if self.operator_input is not None:
@@ -1433,103 +1596,52 @@ class ElectrodeTypeDialog(QDialog):
 class SemImageViewerDialog(QDialog):
     """Steps through one sample's captures, one at a time.
 
-    The images are 2560x1920 TIFs on a share, so each is loaded when it is
-    first shown and then kept, rather than loading all of them up front.
+    The picture and its buttons are a :class:`CaptureBrowser`, which the
+    import window uses as well: choosing a result is the same act as looking
+    at a capture, so it is the same picture at the same size.
     """
 
-    def __init__(self, parent=None, title: str = "", images: list | None = None) -> None:
+    def __init__(self, parent=None, title: str = "", images: list | None = None,
+                 note: str = "", get_scores=None, on_scored=None) -> None:
         super().__init__(parent)
-        self._images = [Path(p) for p in (images or [])]
-        self._index = 0
-        self._loaded: dict[int, QPixmap] = {}
-
         self.setWindowTitle(title or "SEM images")
         self.setMinimumSize(760, 640)
         self.setStyleSheet("QDialog { background-color: #FFFFFF; }")
 
-        self.view = QLabel()
-        self.view.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.view.setMinimumHeight(460)
-        self.view.setStyleSheet(
-            "QLabel { background-color: #111827; border-radius: 8px; color: #E5E7EB; }")
-
-        self.caption = QLabel()
-        self.caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.caption.setStyleSheet("color: #6B6B6B; font-size: 12px;")
-
-        self.previous_button = QPushButton("Previous")
-        self.next_button = QPushButton("Next")
-        for button, step in ((self.previous_button, -1), (self.next_button, 1)):
-            button.setMinimumHeight(38)
-            button.setMinimumWidth(110)
-            button.setStyleSheet(SECONDARY_BUTTON_STYLE)
-            button.clicked.connect(lambda _c, s=step: self._step(s))
-
+        self.browser = CaptureBrowser(images=images)
         close_button = QPushButton("Close")
         close_button.setMinimumHeight(38)
         close_button.setMinimumWidth(110)
         close_button.setStyleSheet(PRIMARY_BUTTON_STYLE)
         apply_modern_shadow(close_button)
         close_button.clicked.connect(self.accept)
+        self.browser.controls.addWidget(close_button, 0)
 
-        controls = QHBoxLayout()
-        controls.setSpacing(8)
-        controls.addWidget(self.previous_button, 0)
-        controls.addWidget(self.next_button, 0)
-        controls.addStretch(1)
-        controls.addWidget(close_button, 0)
+        # The model's reading, beside the capture. Its own thumbnail is off:
+        # the capture is already on screen, life size, and paging here moves
+        # the panel's figures with it.
+        self.model_panel = (CrackScorePanel(get_scores=get_scores,
+                                            on_scored=on_scored)
+                            if images else None)
+        beside = QHBoxLayout()
+        beside.setContentsMargins(18, 16, 18, 16)
+        beside.setSpacing(14)
+        beside.addWidget(self.browser, 3)
+        if self.model_panel is not None:
+            beside.addWidget(self.model_panel, 1)
+        self.setLayout(beside)
 
-        layout = QVBoxLayout()
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(10)
-        layout.addWidget(self.view, 1)
-        layout.addWidget(self.caption, 0)
-        layout.addLayout(controls, 0)
-        self.setLayout(layout)
+        if self.model_panel is not None:
+            self.browser.focused.connect(self.model_panel.focus_on)
+            self.model_panel.score([str(p) for p in (images or [])], note)
+            self.model_panel.show_captures([])
+            self.model_panel.focus_on(self.browser.current())
 
-        self._show_current()
-
-    def _step(self, step: int) -> None:
-        """Move by one, stopping at the ends rather than wrapping.
-
-        Three captures is few enough that wrapping just loses your place; the
-        buttons say where you are instead.
-        """
-        if not self._images:
-            return
-        self._index = max(0, min(self._index + step, len(self._images) - 1))
-        self._show_current()
-
-    def _pixmap(self, index: int) -> QPixmap:
-        if index not in self._loaded:
-            self._loaded[index] = QPixmap(str(self._images[index]))
-        return self._loaded[index]
-
-    def _show_current(self) -> None:
-        total = len(self._images)
-        self.previous_button.setEnabled(self._index > 0)
-        self.next_button.setEnabled(self._index < total - 1)
-
-        if not total:
-            self.view.setText("No images were found for this sample")
-            self.caption.setText("")
-            return
-
-        pixmap = self._pixmap(self._index)
-        if pixmap.isNull():
-            self.view.setText(f"{self._images[self._index].name} could not be opened")
-        else:
-            self.view.setPixmap(pixmap.scaled(
-                self.view.size(), Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation))
-        self.caption.setText(
-            f"{self._index + 1} of {total}   ·   {self._images[self._index].name}")
-
-    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
-        """Re-fit the capture when the window changes size."""
-        super().resizeEvent(event)
-        if self._images:
-            self._show_current()
+    def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        """Let the model go. Nobody is waiting on it."""
+        if self.model_panel is not None:
+            self.model_panel.stop()
+        super().closeEvent(event)
 
 
 class SemSampleDialog(QDialog):
@@ -1547,7 +1659,8 @@ class SemSampleDialog(QDialog):
                  electrode: str = "", position: str = "", electrode_type: str = "",
                  operator: str = "", zoom: str = "", note: str = "",
                  comment: str = "", date: str = "",
-                 measurements: pd.DataFrame | None = None) -> None:
+                 measurements: pd.DataFrame | None = None,
+                 images=(), get_scores=None, on_scored=None) -> None:
         super().__init__(parent)
         self.values: dict[str, str] = {}
         # ``{point: {element column: value or None}}``, the corrected readings.
@@ -1655,7 +1768,33 @@ class SemSampleDialog(QDialog):
         layout.addWidget(self.table, 1)
         layout.addLayout(form, 0)
         layout.addLayout(buttons, 0)
-        self.setLayout(layout)
+
+        # THE MODEL GOES BESIDE, NOT INSIDE. The window opens on the data at
+        # once and the panel fills in seconds later, so a slow model never
+        # stands between an operator and the sample they asked for.
+        # The Result box is a few centimetres to the left, so the panel does
+        # not repeat it.
+        self.model_panel = CrackScorePanel(get_scores=get_scores,
+                                           on_scored=on_scored,
+                                           show_operator=False)
+        beside = QHBoxLayout()
+        beside.setContentsMargins(0, 0, 0, 0)
+        beside.setSpacing(14)
+        # Both stretch, so a window pulled wider gives the room to the capture
+        # as well as to the table. The panel has a floor of its own and will
+        # not be squeezed below it.
+        beside.addLayout(layout, 1)
+        beside.addWidget(self.model_panel, 1)
+        self.setLayout(beside)
+        if images:
+            self.model_panel.score(images, note)
+        else:
+            self.model_panel.show_score(None)
+
+    def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        """Let the model go. Nothing is waiting on its answer."""
+        self.model_panel.stop()
+        super().closeEvent(event)
 
     # ------------------------------------------------------------------
     def _build_measurement_table(self) -> None:
@@ -1856,7 +1995,8 @@ class SemEdxTypeWidget(QWidget):
                  on_update_sample=None, on_update_measurements=None,
                  on_save_sample=None,
                  on_delete_sample=None, on_list_images=None,
-                 on_images_available=None) -> None:
+                 on_images_available=None, on_get_crack_scores=None,
+                 on_crack_scored=None) -> None:
         super().__init__(parent)
         self.generation = str(generation).strip()
         self.electrode_type = str(electrode_type).strip().upper()
@@ -1876,6 +2016,11 @@ class SemEdxTypeWidget(QWidget):
         self.on_delete_sample = on_delete_sample
         # ``folder -> [image path, ...]``, so the tab never walks a directory.
         self.on_list_images = on_list_images
+        # What the crack model said about these captures last time, and where
+        # to put what it says this time. Both optional: without them the model
+        # panel scores from scratch every time it is opened.
+        self.on_get_crack_scores = on_get_crack_scores
+        self.on_crack_scored = on_crack_scored
         # ``folder -> bool``, cheap enough to ask per row while drawing.
         self.on_images_available = on_images_available
 
@@ -2286,6 +2431,18 @@ class SemEdxTypeWidget(QWidget):
         def text(column) -> str:
             return str(sample.get(str(column), "")).strip()
 
+        # The captures themselves, for the model panel beside the form. An
+        # empty list is an ordinary answer: plenty of samples have no images
+        # on this machine, and the panel says so rather than waiting.
+        images: list = []
+        if callable(self.on_list_images):
+            try:
+                images = list(self.on_list_images(
+                    str(sample.get(IMAGES_COLUMN, "")).strip(), position,
+                    text(SemEdxColumns.IMAGES)))
+            except Exception as e:
+                print(f"Could not list the images of {electrode}: {e}")
+
         dialog = SemSampleDialog(
             self, names=self.names, electrode=electrode, position=position,
             electrode_type=text(SemEdxColumns.ELECTRODE_TYPE),
@@ -2295,6 +2452,10 @@ class SemEdxTypeWidget(QWidget):
             comment=text(SemEdxColumns.COMMENT),
             date=text(SemEdxColumns.DATE),
             measurements=measurements,
+            images=images,
+            get_scores=lambda: self._crack_scores(electrode, position),
+            on_scored=lambda name, score, model, note: self._crack_scored(
+                electrode, position, name, score, model, note),
             # Saved while the window is still up, so it closes onto a table
             # that already holds the new figures rather than a second later.
             on_save=lambda: self._save_sample(electrode, position, dialog))
@@ -2388,7 +2549,38 @@ class SemEdxTypeWidget(QWidget):
             return
 
         SemImageViewerDialog(
-            self, title=f"{electrode}, {position}", images=images).exec()
+            self, title=f"{electrode}, {position}", images=images,
+            # So the panel can say how far the model is from the operator,
+            # which is the whole point of showing it here too.
+            note=str(sample.get(str(SemEdxColumns.NOTE), "")).strip(),
+            get_scores=lambda: self._crack_scores(electrode, position),
+            on_scored=lambda name, score, model, note: self._crack_scored(
+                electrode, position, name, score, model, note)).exec()
+
+    # ---- the crack model's scores, kept between openings -----------------
+    def _crack_scores(self, electrode: str, position: str) -> dict:
+        """What the model said about this sample's captures last time."""
+        if not callable(self.on_get_crack_scores):
+            return {}
+        try:
+            return dict(self.on_get_crack_scores(
+                self.generation, electrode, position) or {})
+        except Exception as e:
+            print(f"Could not read the crack scores of {electrode}: {e}")
+            return {}
+
+    def _crack_scored(self, electrode: str, position: str, filename: str,
+                      score: float, model_id: str, note: str) -> bool:
+        """Keep what it has just worked out, so nobody waits for it twice."""
+        if not callable(self.on_crack_scored):
+            return False
+        try:
+            return bool(self.on_crack_scored(self.generation, electrode,
+                                             position, filename, score,
+                                             model_id, note))
+        except Exception as e:
+            print(f"Could not store the crack score of {filename}: {e}")
+            return False
 
     def _report(self, title: str, lines: list[str], error: bool = False) -> None:
         """One place for every message this tab shows."""
@@ -2711,7 +2903,11 @@ class SemEdxGenerationWidget(QWidget):
                 zoom_hint=remembered.get("zoom") or self._zoom_of(result),
                 operator_hint=remembered.get("operator", ""),
                 note_hint=remembered.get("note", ""),
-                comment_hint=remembered.get("comment", ""))
+                comment_hint=remembered.get("comment", ""),
+                # Every capture in the folder. The result is stamped on each
+                # sample in it, so the model is asked the same question: the
+                # worst frame decides.
+                images=list(getattr(result, "images", []) or []))
             self._prepare_dialog(dialog)
             dialog.exec()
         # Taken whichever button was pressed, so a trip back to the captures
@@ -2872,6 +3068,15 @@ class SemEdxGenerationWidget(QWidget):
         if layout is None:
             return
         done, total = self._batch
+        row = getattr(dialog, "buttons_row", None)
+        if row is not None:
+            # INTO THE ROW IT ALREADY HAS. A strip of its own put Cancel on a
+            # line by itself under a line that already held two buttons, which
+            # is a whole row of a window spent on one button.
+            for widget in import_controls(done, total,
+                                          lambda: self._cancel_batch(dialog)):
+                row.insertWidget(row.count() - 1, widget)
+            return
         footer = import_footer(done, total, lambda: self._cancel_batch(dialog))
         # Line the strip up with the dialog's content rather than its frame:
         # some of these carry their own inset and some do not.

@@ -71,6 +71,7 @@ from src.data_access.sampling.interval_db_source import (load_auto,
                                                          set_interval)
 from src.data_access.sampling.run_lengths import KEPT_VATS
 from src.data_access.sampling.switch_db_source import load_switch, set_switch
+from src.data_access.sem_edx import crack_score_db_source as crack_db
 from src.data_access.sem_edx import sem_edx_db_source as sem_db
 from src.data_access.sem_edx import sem_edx_library
 from src.data_access.sem_edx.sem_edx_columns import (
@@ -775,6 +776,24 @@ class DbManager:
         return self._qc_board
 
     # ---- SEM EDX ------------------------------------------------------
+    # ---- crack scores (qc_data) ---------------------------------------
+    def get_crack_scores(self, generation: str, electrode: str,
+                         position: str) -> dict[str, dict]:
+        """``{filename: {score, note, model_id}}`` for one sample's captures.
+
+        What the model said last time, so a window that has been opened
+        before does not spend five seconds a capture arriving at it again.
+        """
+        return crack_db.load_scores(self._session, generation, electrode,
+                                    position)
+
+    def save_crack_score(self, generation: str, electrode: str, position: str,
+                         filename: str, score: float, model_id: str,
+                         note: str = "") -> bool:
+        """Record what the model made of one capture."""
+        return crack_db.save_score(self._session, generation, electrode,
+                                   position, filename, score, model_id, note)
+
     def get_sem_edx_generations(self) -> list[str]:
         """The generations there is data for, oldest first, one tab each."""
         return sem_db.load_generations(self._session) or [DEFAULT_GENERATION]
